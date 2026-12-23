@@ -1,0 +1,117 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isSelf(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // Deterministic membership doc id: {familyId}_{userId}
+    function memberDoc(familyId) {
+      return get(/databases/$(database)/documents/family_members/$(familyId + '_' + request.auth.uid));
+    }
+
+    function isFamilyMember(familyId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/family_members/$(familyId + '_' + request.auth.uid)) &&
+        memberDoc(familyId).data.isActive == true;
+    }
+
+    function isFamilyAdmin(familyId) {
+      return isFamilyMember(familyId) && memberDoc(familyId).data.role == 'admin';
+    }
+
+    // Users collection
+    match /users/{userId} {
+      allow read: if isSignedIn();
+      allow create: if isSelf(userId);
+      allow update: if isSelf(userId);
+      allow delete: if false;
+    }
+
+    // Families collection
+    match /families/{familyId} {
+      allow read: if isSignedIn() && (
+        isFamilyMember(familyId) ||
+        resource.data.inviteCode != null
+      );
+      allow create: if isSignedIn() && request.resource.data.createdBy == request.auth.uid;
+      allow update: if isFamilyAdmin(familyId);
+      allow delete: if isFamilyAdmin(familyId);
+    }
+
+    // Family members collection (id: {familyId}_{userId})
+    match /family_members/{memberId} {
+      allow read: if isSignedIn() && (
+        resource.data.userId == request.auth.uid ||
+        isFamilyMember(resource.data.familyId)
+      );
+      allow create: if isSignedIn() && (
+        // Creator adding themselves as initial admin OR user joining via invite code OR admin adding a member
+        (request.resource.data.userId == request.auth.uid &&
+          memberId == request.resource.data.familyId + '_' + request.auth.uid) ||
+        isFamilyAdmin(request.resource.data.familyId)
+      );
+      allow update: if isFamilyAdmin(resource.data.familyId) ||
+        (resource.data.userId == request.auth.uid &&
+         request.resource.data.role == resource.data.role);
+      allow delete: if isFamilyAdmin(resource.data.familyId) ||
+        resource.data.userId == request.auth.uid;
+    }
+
+    // Categories collection
+    match /categories/{categoryId} {
+      allow read: if isFamilyMember(resource.data.familyId);
+      allow create: if isFamilyAdmin(request.resource.data.familyId) ||
+        (isFamilyMember(request.resource.data.familyId) && request.resource.data.isDefault == true);
+      allow update, delete: if isFamilyAdmin(resource.data.familyId);
+    }
+
+    // Expenses collection
+    match /expenses/{expenseId} {
+      allow read: if isFamilyMember(resource.data.familyId);
+      allow create: if isFamilyMember(request.resource.data.familyId) &&
+        request.resource.data.createdBy == request.auth.uid &&
+        request.resource.data.currencyCode == 'INR' &&
+        request.resource.data.amountPaise > 0;
+      allow update: if isFamilyAdmin(resource.data.familyId) ||
+        (isFamilyMember(resource.data.familyId) && resource.data.createdBy == request.auth.uid);
+      allow delete: if isFamilyAdmin(resource.data.familyId) ||
+        (isFamilyMember(resource.data.familyId) && resource.data.createdBy == request.auth.uid);
+    }
+
+    // Expense splits collection
+    match /expense_splits/{splitId} {
+      allow read: if isFamilyMember(resource.data.familyId);
+      allow create: if isFamilyMember(request.resource.data.familyId) &&
+        request.resource.data.amountPaise >= 0;
+      allow update, delete: if isFamilyMember(resource.data.familyId);
+    }
+
+    // Settlements collection
+    match /settlements/{settlementId} {
+      allow read: if isFamilyMember(resource.data.familyId);
+      allow create: if isFamilyMember(request.resource.data.familyId) &&
+        request.resource.data.amountPaise > 0;
+      allow update: if isFamilyAdmin(resource.data.familyId) ||
+        (isFamilyMember(resource.data.familyId) &&
+         (resource.data.fromMemberId == request.auth.uid ||
+          resource.data.toMemberId == request.auth.uid));
+      allow delete: if isFamilyAdmin(resource.data.familyId);
+    }
+
+    // Notifications collection
+    match /notifications/{notificationId} {
+      allow read: if isFamilyMember(resource.data.familyId) &&
+        (resource.data.recipientUserId == null || resource.data.recipientUserId == request.auth.uid);
+      allow create: if isFamilyMember(request.resource.data.familyId);
+      allow update: if isFamilyMember(resource.data.familyId);
+      allow delete: if isFamilyAdmin(resource.data.familyId) ||
+        resource.data.recipientUserId == request.auth.uid;
+    }
+  }
+}
